@@ -33,3 +33,7 @@
 
 // Sem ninguem carregar nos botoes durante isto, fica aborrecido.
 #define TEDIO_MS (10UL * 60UL * 1000UL)
+
+// Frases inspiradoras em baloes: de quanto em quanto tempo (ao acaso entre estes dois valores).
+#define INSPIRACAO_MIN_MS (20UL * 60UL * 1000UL)
+#define INSPIRACAO_MAX_MS (40UL * 60UL * 1000UL)

@@ -17,6 +17,7 @@
 #include "rede.h"
 #include "claude_ble.h"
 #include "portal.h"
+#include "frases.h"
 #include <qrcode.h>
 
 // ---------- dados partilhados (declarados em estado.h) ----------
@@ -71,7 +72,11 @@ unsigned long acordadoAte = 0;
 bool aDormir = false;
 
 String fala;
-unsigned long falaAte = 0;
+unsigned long falaAte = 0, falaDesde = 0;
+bool falaGrande = false;  // mais do que uma linha: a cara desce para dar espaco ao balao
+float baixar = 0;         // quanto a cara esta descida (pixeis)
+unsigned long proximaInspiracao = 0;
+bool falaVisivel() { return fala.length() && millis() < falaAte; }
 
 struct Coracao { float x, y, vy; int vida; };
 Coracao coracoes[10];
@@ -106,7 +111,9 @@ void brilho(int b) {
 
 void dizer(const String &s, unsigned long ms = 3500) {
   fala = s;
-  falaAte = millis() + ms;
+  falaDesde = millis();
+  falaAte = falaDesde + ms;
+  falaGrande = ecra.textWidth(s, 4) > LARG - 36;
   Serial.printf("DeskBuddy diz: %s\n", s.c_str());
 }
 
@@ -346,6 +353,18 @@ void comportamento(unsigned long agoraMs) {
     humorAte = agoraMs + 1000;
     humorBase();
   }
+  // frase inspiradora de vez em quando (a primeira uns minutos depois de ligar)
+  if (!proximaInspiracao) proximaInspiracao = agoraMs + random(120000, 240000);
+  tm th;
+  if ((long)(agoraMs - proximaInspiracao) >= 0 && vista == Vista::Cara && !falaVisivel() && !temPedido() &&
+      agora(th)) {
+    String f = fraseInspiradora(th);
+    unsigned long dur = min(12000UL, 4000UL + f.length() * 80UL);
+    humor(0.5, 0, 0, 0.8, 0, 0.3, dur);
+    dizer(f, dur);
+    proximaInspiracao = agoraMs + random(INSPIRACAO_MIN_MS, INSPIRACAO_MAX_MS);
+    proximaAtividade = max(proximaAtividade, agoraMs + dur + 5000);
+  }
   if (agoraMs > proximaAtividade) {
     if (vista == Vista::Cara) escolherAtividade(agoraMs);
     proximaAtividade = agoraMs + random(15000, 40000);
@@ -435,6 +454,7 @@ void desenharCara(unsigned long agoraMs) {
   if (dp < 140) piscar = fabsf(1 - dp / 70.0f);
 
   int dx = atual.olharX * 16, dy = atual.olharY * 12;
+  if (baixar > 1) dy = max(dy, 0) + (int)baixar;  // balao grande: a cara desce e nao olha para cima
   desenharOlho(112 + dx, 82 + dy, piscar);
   desenharOlho(208 + dx, 82 + dy, piscar);
 
@@ -443,10 +463,15 @@ void desenharCara(unsigned long agoraMs) {
     ecra.fillEllipse(236 + dx, 128 + dy, 14 * atual.corar, 6 * atual.corar, COR_ROSA);
   }
 
-  int mx = 160 + dx / 2, my = 140 + dy / 3;
-  if (atual.boca > 0.08f) {
-    ecra.fillEllipse(mx, my, 8 + 5 * atual.boca, 3 + 10 * atual.boca, COR_BOCA);
-    ecra.drawEllipse(mx, my, 8 + 5 * atual.boca, 3 + 10 * atual.boca, COR_OLHOS);
+  int mx = 160 + dx / 2, my = 140 + dy / 3 + (int)(baixar * 0.4f);
+  // a falar: a boca mexe-se enquanto o balao aparece
+  float boca = atual.boca;
+  unsigned long aFalar = agoraMs - falaDesde;
+  if (falaVisivel() && aFalar < min(4000UL, 400UL + fala.length() * 55UL))
+    boca = max(boca, 0.12f + 0.22f * fabsf(sinf(aFalar / 85.0f)));
+  if (boca > 0.08f) {
+    ecra.fillEllipse(mx, my, 8 + 5 * boca, 3 + 10 * boca, COR_BOCA);
+    ecra.drawEllipse(mx, my, 8 + 5 * boca, 3 + 10 * boca, COR_OLHOS);
   } else {
     for (int i = -20; i <= 20; i++) {
       float t = i / 20.0f;
@@ -758,14 +783,62 @@ void desenharPortal(unsigned long agoraMs) {
   }
 }
 
-void desenharFala() {
-  if (millis() > falaAte || fala.isEmpty()) return;
-  int w = min(LARG - 16, (int)ecra.textWidth(fala, 4) + 28);
-  int x = (LARG - w) / 2;
-  ecra.fillRoundRect(x, 4, w, 32, 12, COR_BALAO);
-  ecra.setTextDatum(MC_DATUM);
+// Parte o texto em linhas que cabem em "largura" com a fonte dada. Devolve o numero de linhas.
+int partirLinhas(const String &texto, int fonte, int largura, String linhas[], int maxLinhas) {
+  int n = 0;
+  String atualL;
+  int i = 0;
+  while (i < (int)texto.length()) {
+    int fim = texto.indexOf(' ', i);
+    if (fim < 0) fim = texto.length();
+    String palavra = texto.substring(i, fim);
+    i = fim + 1;
+    String tentativa = atualL.isEmpty() ? palavra : atualL + " " + palavra;
+    if (ecra.textWidth(tentativa, fonte) <= largura) {
+      atualL = tentativa;
+      continue;
+    }
+    if (atualL.isEmpty() || n >= maxLinhas - 1) return maxLinhas + 1;  // nao cabe
+    linhas[n++] = atualL;
+    atualL = palavra;
+  }
+  if (atualL.length()) linhas[n++] = atualL;
+  return n;
+}
+
+// Balao de fala por cima da cara. Frases curtas: uma linha grande. Frases compridas: balao maior
+// com um bico a apontar para a boca (e a cara desce um pouco para lhe dar espaco).
+void desenharFala(unsigned long agoraMs) {
+  if (!falaVisivel()) return;
+  String linhas[3];
+  const int largMax = LARG - 36;
+  int fonte = 4, n = partirLinhas(fala, 4, largMax, linhas, 2), passo = 24;
+  if (n > 2) {
+    fonte = 2;
+    passo = 17;
+    n = partirLinhas(fala, 2, largMax, linhas, 3);
+    if (n > 3) n = 3;  // corta o que sobrar (as frases sao escritas para caber)
+  }
+  int w = 0;
+  for (int i = 0; i < n; i++) w = max(w, (int)ecra.textWidth(linhas[i], fonte));
+  w = min(LARG - 8, w + 28);
+  int h = n * passo + (fonte == 4 ? 8 : 10);
+  int x = (LARG - w) / 2, y = 3;
+  // aparece a crescer
+  unsigned long desde = agoraMs - falaDesde;
+  if (desde < 150) {
+    int dw = w * (150 - desde) / 300, dh = h * (150 - desde) / 300;
+    ecra.fillRoundRect(x + dw, y + dh, w - 2 * dw, h - 2 * dh, 12, COR_BALAO);
+    return;
+  }
+  ecra.fillRoundRect(x, y, w, h, 12, COR_BALAO);
+  if (n > 1) {  // bico
+    int bx = 172;
+    ecra.fillTriangle(bx - 8, y + h - 1, bx + 8, y + h - 1, bx - 4, y + h + 8, COR_BALAO);
+  }
+  ecra.setTextDatum(TC_DATUM);
   ecra.setTextColor(TFT_WHITE);
-  ecra.drawString(fala, LARG / 2, 21, 4);
+  for (int i = 0; i < n; i++) ecra.drawString(linhas[i], LARG / 2, y + (fonte == 4 ? 5 : 5) + i * passo, fonte);
 }
 
 void desenhar(unsigned long agoraMs) {
@@ -792,7 +865,7 @@ void desenhar(unsigned long agoraMs) {
       c.vida--;
       desenharCoracao(c.x, c.y, 7, COR_CORACAO);
     }
-    if (vista == Vista::Cara) desenharFala();
+    if (vista == Vista::Cara) desenharFala(agoraMs);
     // pontos no canto: WiFi (verde/vermelho) e Claude (laranja)
     ecra.fillCircle(LARG - 7, ALT - 7, 3, wifiLigado ? TFT_DARKGREEN : ((agoraMs / 500) % 2 ? TFT_RED : FUNDO));
     if (clAtivo) ecra.fillCircle(LARG - 17, ALT - 7, 3, COR_LARANJA);
@@ -810,6 +883,7 @@ void animar(float dt) {
   aproximar(atual.sorriso, alvo.sorriso, 6, dt);
   aproximar(atual.boca, alvo.boca, 8, dt);
   aproximar(atual.corar, alvo.corar, 5, dt);
+  aproximar(baixar, vista == Vista::Cara && falaVisivel() && falaGrande ? 20.0f : 0.0f, 8, dt);
 }
 
 void copiarDados() {
