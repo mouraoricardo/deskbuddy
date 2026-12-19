@@ -16,6 +16,8 @@
 #include "estado.h"
 #include "rede.h"
 #include "claude_ble.h"
+#include "portal.h"
+#include <qrcode.h>
 
 // ---------- dados partilhados (declarados em estado.h) ----------
 SemaphoreHandle_t trinco;
@@ -304,7 +306,7 @@ void tratarEventosClaude(unsigned long agoraMs) {
 void comportamento(unsigned long agoraMs) {
   tm t;
   bool noite = agora(t) && (t.tm_hour >= NOITE_INICIO || t.tm_hour < NOITE_FIM);
-  bool dormir = noite && agoraMs > acordadoAte && !temPedido() && !cl.aEmparelhar;
+  bool dormir = noite && agoraMs > acordadoAte && !temPedido() && !cl.aEmparelhar && !portalAtivo();
 
   if (dormir) {
     if (!aDormir) {
@@ -363,6 +365,14 @@ bool carregado(int pino, bool &anterior, unsigned long &quando) {
 void tratarBotoes(unsigned long agoraMs) {
   static bool b1 = false, b2 = false;
   static unsigned long t1 = 0, t2 = 0;
+  // os dois botoes 3 segundos: abre a configuracao do WiFi
+  static unsigned long ambosDesde = 0;
+  if (digitalRead(PIN_BUTTON_1) == LOW && digitalRead(PIN_BUTTON_2) == LOW) {
+    if (!ambosDesde) ambosDesde = agoraMs;
+    else if (agoraMs - ambosDesde > 3000 && !portalAtivo()) abrirPortal();
+  } else {
+    ambosDesde = 0;
+  }
   bool baixo = carregado(PIN_BUTTON_1, b1, t1);
   bool cima = carregado(PIN_BUTTON_2, b2, t2);
   if (!baixo && !cima) return;
@@ -701,6 +711,53 @@ void desenharEmparelhar() {
   ecra.drawString("Escreve este codigo no PC", LARG / 2, 145, 2);
 }
 
+// Sem WiFi: QR code para o telemovel entrar na rede do DeskBuddy e depois abrir a pagina.
+void desenharPortal(unsigned long agoraMs) {
+  static String textoAntes;
+  static QRCode qr;
+  static uint8_t dadosQR[106];  // qrcode_getBufferSize(3)
+  static bool qrOk = false;
+  String texto = portalTextoQR();
+  if (texto != textoAntes) {
+    textoAntes = texto;
+    qrOk = qrcode_initText(&qr, dadosQR, 3, ECC_LOW, texto.c_str()) == 0;
+  }
+
+  const int lado = 164, escala = 5;
+  ecra.fillRoundRect(3, 3, lado, lado, 6, TFT_WHITE);
+  if (qrOk) {
+    int margem = 3 + (lado - qr.size * escala) / 2;
+    for (int y = 0; y < qr.size; y++)
+      for (int x = 0; x < qr.size; x++)
+        if (qrcode_getModule(&qr, x, y)) ecra.fillRect(margem + x * escala, margem + y * escala, escala, escala, TFT_BLACK);
+  }
+
+  const int x = 176;
+  ecra.setTextDatum(TL_DATUM);
+  if (portalTemCliente()) {
+    ecra.setTextColor(COR_VERDE);
+    ecra.drawString("Ligado!", x, 6, 4);
+    ecra.setTextColor(TFT_WHITE);
+    ecra.drawString("Se a pagina nao", x, 42, 2);
+    ecra.drawString("abrir sozinha, le", x, 60, 2);
+    ecra.drawString("o QR ou abre:", x, 78, 2);
+    ecra.setTextColor(COR_OLHOS);
+    ecra.drawString("192.168.4.1", x, 104, 4);
+  } else {
+    ecra.setTextColor((agoraMs / 600) % 2 ? COR_LARANJA : COR_AMARELO);
+    ecra.drawString("Sem WiFi", x, 6, 4);
+    ecra.setTextColor(TFT_WHITE);
+    ecra.drawString("Le o QR com o", x, 38, 2);
+    ecra.drawString("telemovel", x, 56, 2);
+    ecra.setTextColor(COR_CINZA);
+    ecra.drawString("Rede", x, 84, 2);
+    ecra.drawString("Senha", x, 124, 2);
+    ecra.setTextColor(COR_OLHOS);
+    ecra.drawString(portalRede(), x, 100, 2);
+    ecra.drawString(portalPassword(), x, 140, 4);
+  }
+}
+
 void desenharFala() {
   if (millis() > falaAte || fala.isEmpty()) return;
   int w = min(LARG - 16, (int)ecra.textWidth(fala, 4) + 28);
@@ -717,6 +774,8 @@ void desenhar(unsigned long agoraMs) {
     desenharEmparelhar();
   } else if (temPedido()) {
     desenharPedido(agoraMs);
+  } else if (portalAtivo()) {
+    desenharPortal(agoraMs);
   } else {
     switch (vista) {
       case Vista::Cara: desenharCara(agoraMs); break;
@@ -816,6 +875,7 @@ void loop() {
   copiarDados();
   tratarBotoes(agoraMs);
   tratarWifi(agoraMs);
+  tratarPortal(agoraMs, wifiLigado);
   tratarEventosClaude(agoraMs);
   comportamento(agoraMs);
   animar(dt);

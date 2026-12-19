@@ -5,28 +5,42 @@
 #include <ArduinoJson.h>
 #include "config.h"
 #include "estado.h"
+#include "portal.h"
 #if __has_include("secrets.h")
 #include "secrets.h"
 #endif
 
+void comecarLigacao() {
+  DadosWifi d;
+  if (!lerDadosWifi(d)) {
+    Serial.println("WiFi: nenhuma rede configurada");
+    return;
+  }
+  if (d.eapUtilizador.length()) {
+    // o metodo e o certificado do secrets.h so servem para a rede do secrets.h
+    wpa2_auth_method_t metodo = WPA2_AUTH_PEAP;
+    const char *ca = nullptr;
+#ifdef WIFI_SSID
+    bool doSecrets = d.ssid == WIFI_SSID;
+#ifdef WIFI_EAP_METODO
+    if (doSecrets) metodo = WIFI_EAP_METODO;
+#endif
+#ifdef WIFI_EAP_CA_PEM
+    if (doSecrets) ca = WIFI_EAP_CA_PEM;
+#endif
+#endif
+    Serial.printf("WiFi: a ligar a \"%s\" (WPA2-Enterprise)\n", d.ssid.c_str());
+    WiFi.begin(d.ssid.c_str(), metodo, d.eapIdentidade.c_str(), d.eapUtilizador.c_str(), d.password.c_str(), ca);
+  } else {
+    Serial.printf("WiFi: a ligar a \"%s\"\n", d.ssid.c_str());
+    WiFi.begin(d.ssid.c_str(), d.password.c_str());
+  }
+}
+
 void ligarWifi() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-#ifdef WIFI_EAP_UTILIZADOR
-#ifndef WIFI_EAP_METODO
-#define WIFI_EAP_METODO WPA2_AUTH_PEAP
-#endif
-#ifndef WIFI_EAP_IDENTIDADE
-#define WIFI_EAP_IDENTIDADE WIFI_EAP_UTILIZADOR
-#endif
-#ifndef WIFI_EAP_CA_PEM
-#define WIFI_EAP_CA_PEM NULL
-#endif
-  Serial.println("WiFi: WPA2-Enterprise");
-  WiFi.begin(WIFI_SSID, WIFI_EAP_METODO, WIFI_EAP_IDENTIDADE, WIFI_EAP_UTILIZADOR, WIFI_PASSWORD, WIFI_EAP_CA_PEM);
-#else
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-#endif
+  comecarLigacao();
 }
 
 static bool buscarTempo() {

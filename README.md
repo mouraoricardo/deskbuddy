@@ -17,7 +17,13 @@ acorda quando o Claude trabalha e deixa aprovar ou negar pedidos de autorizacao 
 
 ## Configurar
 
-- WiFi: `src/secrets.h` (ver `src/secrets.example.h`). Suporta WPA2-Enterprise.
+- WiFi pelo telemovel: se o DeskBuddy nao conseguir ligar em 30 s (ou 3 min depois de perder a rede),
+  mostra um QR code. Le-o com a camara do telemovel para entrar na rede `DeskBuddy-XXXX`; a pagina de
+  configuracao abre sozinha (ou abre `192.168.4.1`). Escolhe a rede, escreve a palavra-passe e carrega em
+  Guardar: fica na flash e a placa reinicia. Para abrir a configuracao a qualquer altura, carrega nos
+  dois botoes durante 3 segundos. Suporta WPA2-Enterprise (utilizador e palavra-passe, PEAP).
+- WiFi no codigo (opcional): `src/secrets.h` (ver `src/secrets.example.h`). So e usado enquanto nao
+  houver uma rede guardada pela pagina; "Esquecer rede guardada" volta a ele.
 - Local do tempo, fuso, noite, brilho, acoes, utilizador do GitHub e Bluetooth: `src/config.h`.
 
 ## Ligar a app Claude
