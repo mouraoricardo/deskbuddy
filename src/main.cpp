@@ -1,0 +1,826 @@
+// DeskBuddy: um companheiro de secretaria para a LilyGO T-Display-S3.
+// Liga-se ao WiFi, acerta a hora e vai fazendo coisas sozinho: pisca os olhos, olha a volta,
+// muda de humor, diz frases e mostra paginas (relogio, tempo, lua, acoes, GitHub, Claude).
+// Liga-se tambem por Bluetooth a app Claude desktop: acorda quando o Claude trabalha e
+// deixa aprovar ou negar pedidos de autorizacao com os botoes.
+//
+// Botao de baixo (BOOT): proxima pagina.   Num pedido do Claude: NAO.
+// Botao de cima:          festas.            Num pedido do Claude: SIM.
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <TFT_eSPI.h>
+#include <time.h>
+#include "pinos.h"
+#include "config.h"
+#include "estado.h"
+#include "rede.h"
+#include "claude_ble.h"
+
+// ---------- dados partilhados (declarados em estado.h) ----------
+SemaphoreHandle_t trinco;
+DadosTempo tempoAtual;
+Acao acoes[MAX_ACOES];
+int numAcoes = 0;
+DadosGitHub github;
+DadosClaude claude;
+
+// copias tiradas no inicio de cada imagem
+static DadosTempo tp;
+static Acao ac[MAX_ACOES];
+static DadosGitHub gh;
+static DadosClaude cl;
+static bool clAtivo = false;
+
+TFT_eSPI tft;
+TFT_eSprite ecra(&tft);
+
+constexpr int LARG = 320;
+constexpr int ALT = 170;
+
+uint16_t FUNDO, COR_OLHOS, COR_BOCA, COR_ROSA, COR_BALAO, COR_CINZA, COR_AMARELO, COR_AZUL, COR_CORACAO, COR_VERDE,
+    COR_VERMELHO, COR_LARANJA, COR_LUA_ESCURA;
+
+// ---------- cara ----------
+
+struct Cara {
+  float olharX = 0, olharY = 0;  // -1..1
+  float aberto = 1;              // 0 fechado, 1 aberto
+  float feliz = 0;               // olhos em ^ ^
+  float sono = 0;                // palpebra de cima a descer
+  float espanto = 0;             // olhos maiores
+  float sorriso = 0.35;          // -1 triste, 1 sorriso grande
+  float boca = 0;                // boca aberta
+  float corar = 0;               // bochechas
+};
+Cara atual, alvo;
+
+void aproximar(float &a, float b, float k, float dt) { a += (b - a) * min(1.0f, k * dt); }
+
+// ---------- estado ----------
+
+enum class Vista { Cara, Relogio, Tempo, Lua, Acoes, GitHub, Claude };
+Vista vista = Vista::Cara;
+unsigned long vistaAte = 0;
+
+unsigned long proximoOlhar = 0, proximoPiscar = 0, piscarInicio = 0;
+unsigned long humorAte = 0, proximaAtividade = 0, ultimoToque = 0;
+unsigned long acordadoAte = 0;
+bool aDormir = false;
+
+String fala;
+unsigned long falaAte = 0;
+
+struct Coracao { float x, y, vy; int vida; };
+Coracao coracoes[10];
+
+bool wifiLigado = false, horaConfigurada = false;
+int brilhoAtual = -1;
+
+// para notar mudancas no Claude
+bool clAtivoAntes = false;
+int clCorrerAntes = 0;
+bool pedidoAntes = false;
+
+const char *DIAS[] = {"Domingo", "Segunda", "Terca", "Quarta", "Quinta", "Sexta", "Sabado"};
+const char *MESES[] = {"Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out", "Nov", "Dez"};
+
+// ---------- utilidades ----------
+
+bool horaValida() { return time(nullptr) > 1700000000; }
+
+bool agora(tm &t) {
+  if (!horaValida()) return false;
+  time_t n = time(nullptr);
+  localtime_r(&n, &t);
+  return true;
+}
+
+void brilho(int b) {
+  if (b == brilhoAtual) return;
+  brilhoAtual = b;
+  analogWrite(PIN_LCD_BL, b);
+}
+
+void dizer(const String &s, unsigned long ms = 3500) {
+  fala = s;
+  falaAte = millis() + ms;
+  Serial.printf("DeskBuddy diz: %s\n", s.c_str());
+}
+
+bool temPedido() { return clAtivo && !cl.pedidoId.isEmpty(); }
+
+void humorBase() {
+  alvo.feliz = 0;
+  alvo.espanto = 0;
+  alvo.boca = 0;
+  alvo.corar = 0;
+  if (clAtivo && cl.aCorrer > 0) {  // concentrado enquanto o Claude trabalha
+    alvo.sono = 0.2f;
+    alvo.sorriso = 0.15f;
+    return;
+  }
+  bool tedio = millis() - ultimoToque > TEDIO_MS;
+  alvo.sono = tedio ? 0.35f : 0;
+  alvo.sorriso = tedio ? 0.0f : 0.35f;
+}
+
+void humor(float feliz, float sono, float espanto, float sorriso, float boca, float corar, unsigned long ms) {
+  alvo.feliz = feliz;
+  alvo.sono = sono;
+  alvo.espanto = espanto;
+  alvo.sorriso = sorriso;
+  alvo.boca = boca;
+  alvo.corar = corar;
+  humorAte = millis() + ms;
+}
+
+void largarCoracoes(int n) {
+  for (auto &c : coracoes) {
+    if (n == 0) break;
+    if (c.vida > 0) continue;
+    c.x = random(40, LARG - 40);
+    c.y = random(90, ALT);
+    c.vy = random(30, 70) / 10.0f;
+    c.vida = random(25, 45);
+    n--;
+  }
+}
+
+// categoria do codigo WMO: 0 sol, 1 sol e nuvens, 2 nuvens, 3 nevoeiro, 4 chuva, 5 neve, 6 trovoada
+int categoriaTempo(int c) {
+  if (c == 0) return 0;
+  if (c <= 2) return 1;
+  if (c == 3) return 2;
+  if (c == 45 || c == 48) return 3;
+  if ((c >= 51 && c <= 67) || (c >= 80 && c <= 82)) return 4;
+  if ((c >= 71 && c <= 77) || c == 85 || c == 86) return 5;
+  if (c >= 95) return 6;
+  return 2;
+}
+
+const char *descricaoTempo(int c) {
+  switch (categoriaTempo(c)) {
+    case 0: return "Ceu limpo";
+    case 1: return "Algumas nuvens";
+    case 2: return "Nublado";
+    case 3: return "Nevoeiro";
+    case 4: return c >= 80 ? "Aguaceiros" : (c <= 57 ? "Chuvisco" : "Chuva");
+    case 5: return "Neve";
+    default: return "Trovoada";
+  }
+}
+
+// fase da lua: 0 nova, 0.25 quarto crescente, 0.5 cheia, 0.75 quarto minguante
+float faseLua() {
+  double dias = time(nullptr) / 86400.0 + 2440587.5 - 2451550.1;
+  double f = fmod(dias / 29.530588853, 1.0);
+  return f < 0 ? f + 1 : f;
+}
+
+bool paginaDisponivel(Vista v) {
+  switch (v) {
+    case Vista::Cara: return true;
+    case Vista::Relogio: return true;
+    case Vista::Tempo: return true;
+    case Vista::Lua: return horaValida();
+    case Vista::Acoes:
+      for (int i = 0; i < numAcoes; i++)
+        if (ac[i].ok) return true;
+      return false;
+    case Vista::GitHub: return gh.ok;
+    case Vista::Claude: return clAtivo;
+  }
+  return false;
+}
+
+Vista proximaPagina(Vista v) {
+  for (int i = 0; i < 7; i++) {
+    v = (Vista)(((int)v + 1) % 7);
+    if (paginaDisponivel(v)) return v;
+  }
+  return Vista::Cara;
+}
+
+// ---------- comportamento ----------
+
+String fraseDoMomento() {
+  tm t;
+  bool temHora = agora(t);
+  int r = random(100);
+  if (millis() - ultimoToque > TEDIO_MS && r < 40) return "Brinca comigo!";
+  if (tp.ok && r < 35) {
+    int cat = categoriaTempo(tp.codigo);
+    if (cat == 4 || cat == 6) return "Esta a chover!";
+    if (tp.temperatura >= 28) return String("Que calor! ") + (int)round(tp.temperatura) + " graus";
+    if (tp.temperatura <= 8) return String("Brrr... ") + (int)round(tp.temperatura) + " graus";
+    if (cat == 0 && tp.deDia) return "Esta sol la fora!";
+  }
+  if (clAtivo && cl.tokensHoje > 0 && r < 45) return String(cl.tokensHoje / 1000) + "k tokens hoje!";
+  if (temHora && r < 70) {
+    int h = t.tm_hour;
+    if (h >= 7 && h < 11) return "Bom dia!";
+    if (h >= 12 && h < 14) return "Hora de almocar?";
+    if (h >= 15 && h < 18) return random(2) ? "Ja bebeste agua?" : "Faz uma pausa!";
+    if (h >= 19) return "Boa noite!";
+  }
+  const char *gerais[] = {"Ola!", "Estou aqui :)", "Bora trabalhar!", "Gosto desta mesa", "Hmm...", "La la la~"};
+  return gerais[random(6)];
+}
+
+void mostrar(Vista v, unsigned long agoraMs, unsigned long ms = 8000) {
+  vista = v;
+  vistaAte = agoraMs + ms;
+}
+
+void escolherAtividade(unsigned long agoraMs) {
+  int r = random(100);
+  if (r < 12) mostrar(Vista::Relogio, agoraMs);
+  else if (r < 20 && tp.ok) mostrar(Vista::Tempo, agoraMs);
+  else if (r < 25 && paginaDisponivel(Vista::Lua)) mostrar(Vista::Lua, agoraMs);
+  else if (r < 32 && paginaDisponivel(Vista::Acoes)) mostrar(Vista::Acoes, agoraMs);
+  else if (r < 37 && gh.ok) mostrar(Vista::GitHub, agoraMs);
+  else if (r < 45 && clAtivo) mostrar(Vista::Claude, agoraMs);
+  else if (r < 65) {
+    humor(0.6, 0, 0, 0.8, 0, 0, 3500);
+    dizer(fraseDoMomento());
+  } else if (r < 75) {
+    humor(0, 0, 1, 0, 0.6, 0, 1500);  // espantado
+  } else if (r < 85) {
+    humor(1, 0, 0, 0.9, 0, 0.5, 3000);  // contente
+  } else if (r < 93) {
+    humor(0, 0.6, 0, 0, 1, 0, 2500);  // bocejo
+    dizer("*boceja*", 2500);
+  } else {
+    humor(0, 0.2, 0, 0.2, 0.25, 0, 3000);  // assobiar
+    dizer("fiu fiu~", 3000);
+  }
+}
+
+void tratarWifi(unsigned long agoraMs) {
+  bool ligado = WiFi.status() == WL_CONNECTED;
+  if (ligado && !wifiLigado) {
+    Serial.printf("WiFi ligado. IP da placa: %s\n", WiFi.localIP().toString().c_str());
+    if (!horaConfigurada) {
+      configTzTime(FUSO_HORARIO, "pool.ntp.org", "time.google.com");
+      horaConfigurada = true;
+    }
+    humor(0.8, 0, 0.6, 0.8, 0, 0, 2500);
+    dizer("Ja tenho internet!");
+  } else if (!ligado && wifiLigado) {
+    humor(0, 0, 0.3, -0.5, 0, 0, 3000);
+    dizer("Perdi o WiFi...");
+  }
+  wifiLigado = ligado;
+}
+
+// reage ao que o Claude esta a fazer
+void tratarEventosClaude(unsigned long agoraMs) {
+  if (clAtivo && !clAtivoAntes) {
+    humor(1, 0, 0.5, 0.9, 0, 0.4, 2500);
+    dizer("Ola Claude!");
+  } else if (!clAtivo && clAtivoAntes) {
+    humor(0, 0.2, 0, -0.2, 0, 0, 2500);
+    dizer("Adeus Claude...");
+  }
+  int correr = clAtivo ? cl.aCorrer : 0;
+  if (correr > 0 && clCorrerAntes == 0) {
+    acordadoAte = max(acordadoAte, agoraMs + 60000);
+    humor(0, 0, 1, 0.4, 0.4, 0, 1500);
+    dizer("O Claude esta a trabalhar!");
+  } else if (correr == 0 && clCorrerAntes > 0) {
+    humor(1, 0, 0, 1, 0, 0.3, 3000);
+    dizer("O Claude acabou!");
+  }
+  if (correr > 0) acordadoAte = max(acordadoAte, agoraMs + 60000);
+
+  bool pedido = temPedido();
+  if (pedido && !pedidoAntes) acordadoAte = max(acordadoAte, agoraMs + 60000);
+  clAtivoAntes = clAtivo;
+  clCorrerAntes = correr;
+  pedidoAntes = pedido;
+}
+
+void comportamento(unsigned long agoraMs) {
+  tm t;
+  bool noite = agora(t) && (t.tm_hour >= NOITE_INICIO || t.tm_hour < NOITE_FIM);
+  bool dormir = noite && agoraMs > acordadoAte && !temPedido() && !cl.aEmparelhar;
+
+  if (dormir) {
+    if (!aDormir) {
+      vista = Vista::Cara;
+      aDormir = true;
+    }
+    brilho(BRILHO_NOITE);
+    alvo = Cara();
+    alvo.aberto = 0.05;
+    alvo.sorriso = 0.15;
+    alvo.olharY = 0.3;
+    return;
+  }
+  if (aDormir) {
+    aDormir = false;
+    humor(0, 0.5, 0.8, 0, 0.5, 0, 2000);
+    dizer(noite ? "Hm? Que foi?" : "Bom dia!");
+  }
+  alvo.aberto = 1;
+  brilho(noite && !temPedido() ? BRILHO_NOITE * 3 : BRILHO_DIA);
+
+  if (vista != Vista::Cara && agoraMs > vistaAte) vista = Vista::Cara;
+  if (!paginaDisponivel(vista)) vista = Vista::Cara;
+
+  bool focado = clAtivo && cl.aCorrer > 0;
+  if (agoraMs > proximoOlhar) {
+    bool centro = random(3) == 0;
+    alvo.olharX = centro ? 0 : random(-100, 101) / 100.0f;
+    alvo.olharY = centro ? 0 : random(-70, 71) / 100.0f;
+    proximoOlhar = agoraMs + (focado ? random(300, 1200) : random(800, 3500));
+  }
+  if (agoraMs > proximoPiscar) {
+    piscarInicio = agoraMs;
+    proximoPiscar = agoraMs + (random(5) == 0 ? 280 : random(1800, 6000));
+  }
+  if (agoraMs > humorAte) {
+    humorAte = agoraMs + 1000;
+    humorBase();
+  }
+  if (agoraMs > proximaAtividade) {
+    if (vista == Vista::Cara) escolherAtividade(agoraMs);
+    proximaAtividade = agoraMs + random(15000, 40000);
+  }
+}
+
+// ---------- botoes ----------
+
+bool carregado(int pino, bool &anterior, unsigned long &quando) {
+  bool agoraBaixo = digitalRead(pino) == LOW;
+  bool novo = agoraBaixo && !anterior && millis() - quando > 150;
+  if (agoraBaixo != anterior) quando = millis();
+  anterior = agoraBaixo;
+  return novo;
+}
+
+void tratarBotoes(unsigned long agoraMs) {
+  static bool b1 = false, b2 = false;
+  static unsigned long t1 = 0, t2 = 0;
+  bool baixo = carregado(PIN_BUTTON_1, b1, t1);
+  bool cima = carregado(PIN_BUTTON_2, b2, t2);
+  if (!baixo && !cima) return;
+
+  ultimoToque = agoraMs;
+  if (aDormir) acordadoAte = agoraMs + 30000;
+
+  if (temPedido()) {
+    decidirClaude(cima);
+    vista = Vista::Cara;
+    if (cima) {
+      humor(1, 0, 0, 1, 0, 0.3, 2500);
+      dizer("Aprovado!", 2500);
+    } else {
+      humor(0, 0, 0.3, -0.4, 0, 0, 2500);
+      dizer("Negado.", 2500);
+    }
+    return;
+  }
+
+  if (baixo) {
+    mostrar(proximaPagina(vista), agoraMs, 10000);
+    proximaAtividade = agoraMs + 20000;
+  }
+  if (cima) {
+    vista = Vista::Cara;
+    humor(1, 0, 0, 1, 0, 1, 2500);
+    largarCoracoes(5);
+    const char *f[] = {"Hehe!", "Gosto disso!", "<3", "Mais!", "Obrigado!"};
+    dizer(f[random(5)], 2500);
+    proximaAtividade = agoraMs + 15000;
+  }
+}
+
+// ---------- desenho: cara ----------
+
+void desenharOlho(int cx, int cy, float piscar) {
+  float s = 1 + 0.18f * atual.espanto;
+  int w = 52 * s;
+  int h = max(6, (int)(70 * s * atual.aberto * piscar));
+  int x = cx - w / 2, y = cy - h / 2;
+  ecra.fillRoundRect(x, y, w, h, min(16, h / 2), COR_OLHOS);
+  if (h > 24) ecra.fillCircle(x + w * 0.7f, y + h * 0.28f, 5, TFT_WHITE);
+  if (atual.feliz > 0.02f) {
+    int r = w * 0.8f;
+    ecra.fillCircle(cx, y + h + r - (int)(atual.feliz * h * 0.6f), r, FUNDO);
+  }
+  if (atual.sono > 0.02f) ecra.fillRect(x - 2, y - 2, w + 4, (int)(atual.sono * h * 0.6f) + 2, FUNDO);
+}
+
+void desenharCoracao(int x, int y, int s, uint16_t c) {
+  ecra.fillCircle(x - s / 2, y, s / 2 + 1, c);
+  ecra.fillCircle(x + s / 2, y, s / 2 + 1, c);
+  ecra.fillTriangle(x - s - 1, y + 1, x + s + 1, y + 1, x, y + s + s / 2, c);
+}
+
+void desenharCara(unsigned long agoraMs) {
+  float piscar = 1;
+  unsigned long dp = agoraMs - piscarInicio;
+  if (dp < 140) piscar = fabsf(1 - dp / 70.0f);
+
+  int dx = atual.olharX * 16, dy = atual.olharY * 12;
+  desenharOlho(112 + dx, 82 + dy, piscar);
+  desenharOlho(208 + dx, 82 + dy, piscar);
+
+  if (atual.corar > 0.05f) {
+    ecra.fillEllipse(84 + dx, 128 + dy, 14 * atual.corar, 6 * atual.corar, COR_ROSA);
+    ecra.fillEllipse(236 + dx, 128 + dy, 14 * atual.corar, 6 * atual.corar, COR_ROSA);
+  }
+
+  int mx = 160 + dx / 2, my = 140 + dy / 3;
+  if (atual.boca > 0.08f) {
+    ecra.fillEllipse(mx, my, 8 + 5 * atual.boca, 3 + 10 * atual.boca, COR_BOCA);
+    ecra.drawEllipse(mx, my, 8 + 5 * atual.boca, 3 + 10 * atual.boca, COR_OLHOS);
+  } else {
+    for (int i = -20; i <= 20; i++) {
+      float t = i / 20.0f;
+      int y = my + atual.sorriso * 8 * (1 - t * t) - atual.sorriso * 4;
+      ecra.fillCircle(mx + i, y, 2, COR_OLHOS);
+    }
+  }
+
+  if (aDormir) {
+    ecra.setTextDatum(MC_DATUM);
+    ecra.setTextColor(COR_CINZA);
+    for (int i = 0; i < 3; i++) {
+      float f = ((agoraMs / 30 + i * 33) % 100) / 100.0f;
+      ecra.drawString("z", 250 + i * 14 + f * 10, 70 - f * 60, 2 + (i > 0 ? 2 : 0));
+    }
+  }
+
+  // o Claude esta a trabalhar: tres pontinhos a andar por baixo da boca
+  if (clAtivo && cl.aCorrer > 0 && !aDormir) {
+    int passo = (agoraMs / 250) % 4;
+    for (int i = 0; i < 3; i++) ecra.fillCircle(150 + i * 10, 162, 2, i < passo ? COR_LARANJA : COR_BALAO);
+  }
+}
+
+// ---------- desenho: paginas ----------
+
+void titulo(const char *t) {
+  ecra.setTextDatum(TC_DATUM);
+  ecra.setTextColor(COR_CINZA);
+  ecra.drawString(t, LARG / 2, 4, 2);
+}
+
+void desenharGraus(int x, int y, int r, uint16_t c) {
+  ecra.drawCircle(x, y, r, c);
+  ecra.drawCircle(x, y, r - 1, c);
+}
+
+void desenharRelogio() {
+  tm t;
+  ecra.setTextDatum(MC_DATUM);
+  ecra.setTextColor(COR_OLHOS);
+  if (!agora(t)) {
+    ecra.drawString("--:--", LARG / 2, 70, 7);
+    ecra.setTextColor(COR_CINZA);
+    ecra.drawString("A acertar a hora...", LARG / 2, 140, 4);
+    return;
+  }
+  char hhmm[6];
+  snprintf(hhmm, sizeof hhmm, "%02d:%02d", t.tm_hour, t.tm_min);
+  ecra.drawString(hhmm, LARG / 2, 68, 8);
+  char data[32];
+  snprintf(data, sizeof data, "%s, %d %s", DIAS[t.tm_wday], t.tm_mday, MESES[t.tm_mon]);
+  ecra.setTextColor(TFT_WHITE);
+  ecra.drawString(data, LARG / 2, 145, 4);
+  ecra.fillRect(40, 160, 240 * t.tm_sec / 59, 3, COR_CINZA);
+}
+
+void desenharNuvem(int x, int y, uint16_t c) {
+  ecra.fillCircle(x - 20, y + 6, 16, c);
+  ecra.fillCircle(x + 2, y - 4, 22, c);
+  ecra.fillCircle(x + 24, y + 6, 16, c);
+  ecra.fillRect(x - 20, y + 6, 44, 17, c);
+}
+
+void desenharSolOuLua(int x, int y, int r) {
+  if (tp.deDia) {
+    for (int a = 0; a < 360; a += 45) {
+      float rad = a * DEG_TO_RAD;
+      ecra.drawWideLine(x + cosf(rad) * (r + 5), y + sinf(rad) * (r + 5), x + cosf(rad) * (r + 13),
+                        y + sinf(rad) * (r + 13), 3, COR_AMARELO, FUNDO);
+    }
+    ecra.fillCircle(x, y, r, COR_AMARELO);
+  } else {
+    ecra.fillCircle(x, y, r, COR_AMARELO);
+    ecra.fillCircle(x + r / 2, y - r / 3, r, FUNDO);
+  }
+}
+
+void desenharIconeTempo(int x, int y) {
+  switch (categoriaTempo(tp.codigo)) {
+    case 0: desenharSolOuLua(x, y, 24); break;
+    case 1:
+      desenharSolOuLua(x + 16, y - 16, 18);
+      desenharNuvem(x - 4, y + 8, TFT_WHITE);
+      break;
+    case 3:
+      for (int i = 0; i < 4; i++) ecra.fillRoundRect(x - 36 + (i % 2) * 8, y - 22 + i * 14, 64, 5, 2, COR_CINZA);
+      break;
+    case 4:
+      desenharNuvem(x, y - 8, COR_CINZA);
+      for (int i = 0; i < 4; i++) ecra.drawWideLine(x - 22 + i * 14, y + 22, x - 28 + i * 14, y + 36, 3, COR_AZUL, FUNDO);
+      break;
+    case 5:
+      desenharNuvem(x, y - 8, TFT_WHITE);
+      for (int i = 0; i < 4; i++) ecra.fillCircle(x - 22 + i * 14, y + 28 + (i % 2) * 6, 3, TFT_WHITE);
+      break;
+    case 6:
+      desenharNuvem(x, y - 8, COR_CINZA);
+      ecra.fillTriangle(x + 2, y + 14, x - 10, y + 32, x + 2, y + 30, COR_AMARELO);
+      ecra.fillTriangle(x - 2, y + 28, x + 8, y + 28, x - 6, y + 46, COR_AMARELO);
+      break;
+    default: desenharNuvem(x, y, COR_CINZA); break;
+  }
+}
+
+void desenharTempo() {
+  ecra.setTextDatum(MC_DATUM);
+  if (!tp.ok) {
+    ecra.setTextColor(COR_CINZA);
+    ecra.drawString(wifiLigado ? "A ver o tempo..." : "Sem WiFi", LARG / 2, ALT / 2, 4);
+    return;
+  }
+  desenharIconeTempo(80, 70);
+  char temp[8];
+  snprintf(temp, sizeof temp, "%d", (int)round(tp.temperatura));
+  ecra.setTextColor(TFT_WHITE);
+  ecra.setTextDatum(MR_DATUM);
+  ecra.drawString(temp, 250, 70, 7);
+  desenharGraus(262, 52, 6, TFT_WHITE);
+  ecra.setTextDatum(ML_DATUM);
+  ecra.drawString("C", 272, 72, 4);
+  ecra.setTextDatum(MC_DATUM);
+  ecra.setTextColor(COR_OLHOS);
+  ecra.drawString(descricaoTempo(tp.codigo), LARG / 2, 145, 4);
+}
+
+void desenharLua() {
+  float f = faseLua();
+  const int cx = 75, cy = 88, r = 56;
+  ecra.fillCircle(cx, cy, r, COR_LUA_ESCURA);
+  float k = cosf(2 * PI * f);
+  for (int y = -r; y <= r; y++) {
+    float w = sqrtf((float)(r * r - y * y));
+    float a, b;  // parte iluminada, da esquerda para a direita
+    if (f < 0.5f) { a = k * w; b = w; }   // a crescer: luz a direita
+    else { a = -w; b = -k * w; }          // a minguar: luz a esquerda
+    if (b > a) ecra.drawFastHLine(cx + (int)a, cy + y, (int)(b - a) + 1, TFT_LIGHTGREY);
+  }
+
+  const char *nomes[8][2] = {{"Lua", "nova"},           {"Lua", "crescente"}, {"Quarto", "crescente"},
+                             {"Crescente", "gibosa"},   {"Lua", "cheia"},     {"Minguante", "gibosa"},
+                             {"Quarto", "minguante"},   {"Lua", "minguante"}};
+  int i = (int)floorf(f * 8 + 0.5f) % 8;
+  ecra.setTextDatum(TL_DATUM);
+  ecra.setTextColor(TFT_WHITE);
+  ecra.drawString(nomes[i][0], 150, 28, 4);
+  ecra.drawString(nomes[i][1], 150, 56, 4);
+  int luz = (int)round((1 - k) / 2 * 100);
+  float diasCheia = (f < 0.5f ? 0.5f - f : 1.5f - f) * 29.53f;
+  ecra.setTextColor(COR_CINZA);
+  ecra.drawString(String(luz) + "% iluminada", 150, 100, 2);
+  int d = (int)round(diasCheia);
+  ecra.drawString(d == 0 || d >= 29 ? String("Cheia hoje!") : String("Cheia daqui a ") + d + (d == 1 ? " dia" : " dias"),
+                  150, 122, 2);
+}
+
+String formatarPreco(float p) {
+  char b[16];
+  if (p >= 1000) snprintf(b, sizeof b, "%.0f", p);
+  else if (p >= 10) snprintf(b, sizeof b, "%.2f", p);
+  else snprintf(b, sizeof b, "%.4f", p);
+  return b;
+}
+
+void desenharAcoes() {
+  titulo("Mercados");
+  int y = 26;
+  for (int i = 0; i < numAcoes; i++, y += 36) {
+    String nome = ac[i].simbolo;
+    nome.replace("^", "");
+    nome.replace("=X", "");
+    ecra.setTextColor(TFT_WHITE);
+    ecra.setTextDatum(ML_DATUM);
+    ecra.drawString(nome, 10, y + 14, 4);
+    if (!ac[i].ok) {
+      ecra.setTextColor(COR_CINZA);
+      ecra.setTextDatum(MR_DATUM);
+      ecra.drawString("...", 310, y + 14, 4);
+      continue;
+    }
+    ecra.setTextDatum(MR_DATUM);
+    ecra.drawString(formatarPreco(ac[i].preco), 225, y + 14, 4);
+    char v[12];
+    snprintf(v, sizeof v, "%+.1f%%", ac[i].variacao);
+    ecra.setTextColor(ac[i].variacao >= 0 ? COR_VERDE : COR_VERMELHO);
+    ecra.drawString(v, 312, y + 14, 4);
+  }
+}
+
+void contador(int x, int valor, const char *nome) {
+  ecra.setTextDatum(MC_DATUM);
+  ecra.setTextColor(TFT_WHITE);
+  ecra.drawString(String(valor), x, 78, valor < 1000 ? 7 : 4);
+  ecra.setTextColor(COR_CINZA);
+  ecra.drawString(nome, x, 122, 2);
+}
+
+void desenharGitHub() {
+  titulo("GitHub @" GITHUB_UTILIZADOR);
+  contador(55, gh.seguidores, "seguidores");
+  contador(160, gh.repos, "repositorios");
+  contador(265, gh.estrelas, "estrelas");
+}
+
+void desenharPaginaClaude() {
+  titulo("Claude");
+  ecra.setTextDatum(TL_DATUM);
+  ecra.setTextColor(COR_LARANJA);
+  String linha = String(cl.total) + (cl.total == 1 ? " sessao" : " sessoes");
+  if (cl.aCorrer) linha += String(", ") + cl.aCorrer + " a trabalhar";
+  ecra.drawString(linha, 12, 28, 4);
+  ecra.setTextColor(TFT_WHITE);
+  if (cl.msg.length()) ecra.drawString(cl.msg.substring(0, 44), 12, 64, 2);
+  ecra.setTextColor(COR_CINZA);
+  if (cl.entrada.length()) ecra.drawString(cl.entrada.substring(0, 44), 12, 86, 2);
+  ecra.setTextColor(TFT_WHITE);
+  ecra.drawString(String(cl.tokensHoje / 1000) + "k tokens hoje", 12, 120, 4);
+}
+
+void desenharPedido(unsigned long agoraMs) {
+  // moldura a piscar: o DeskBuddy esta impaciente
+  uint16_t moldura = (agoraMs / 400) % 2 ? COR_LARANJA : COR_AMARELO;
+  for (int i = 0; i < 3; i++) ecra.drawRoundRect(i, i, LARG - 2 * i, ALT - 2 * i, 10, moldura);
+
+  ecra.setTextDatum(TC_DATUM);
+  ecra.setTextColor(COR_LARANJA);
+  ecra.drawString("O Claude pede autorizacao", LARG / 2, 8, 2);
+  ecra.setTextColor(TFT_WHITE);
+  ecra.drawString(cl.pedidoFerramenta.substring(0, 20), LARG / 2, 28, 4);
+
+  ecra.setTextDatum(TL_DATUM);
+  ecra.setTextColor(COR_CINZA);
+  String dica = cl.pedidoDica;
+  for (int l = 0; l < 3 && dica.length(); l++) {
+    ecra.drawString(dica.substring(0, 46), 12, 62 + l * 18, 2);
+    dica = dica.substring(min((int)dica.length(), 46));
+  }
+
+  // olhos impacientes a olhar para os botoes
+  int ox = ((agoraMs / 300) % 2) ? -3 : 3;
+  ecra.fillRoundRect(146 + ox, 128, 10, 16, 4, COR_OLHOS);
+  ecra.fillRoundRect(164 + ox, 128, 10, 16, 4, COR_OLHOS);
+
+  ecra.setTextDatum(BL_DATUM);
+  ecra.setTextColor(COR_VERMELHO);
+  ecra.drawString("Baixo: NAO", 12, 162, 4);
+  ecra.setTextDatum(BR_DATUM);
+  ecra.setTextColor(COR_VERDE);
+  ecra.drawString("Cima: SIM", 308, 162, 4);
+}
+
+void desenharEmparelhar() {
+  ecra.setTextDatum(TC_DATUM);
+  ecra.setTextColor(COR_LARANJA);
+  ecra.drawString("Emparelhar com o Claude", LARG / 2, 10, 4);
+  char cod[8];
+  snprintf(cod, sizeof cod, "%06lu", (unsigned long)cl.codigoEmparelhar);
+  ecra.setTextColor(TFT_WHITE);
+  ecra.setTextDatum(MC_DATUM);
+  ecra.drawString(cod, LARG / 2, 88, 7);
+  ecra.setTextColor(COR_CINZA);
+  ecra.drawString("Escreve este codigo no PC", LARG / 2, 145, 2);
+}
+
+void desenharFala() {
+  if (millis() > falaAte || fala.isEmpty()) return;
+  int w = min(LARG - 16, (int)ecra.textWidth(fala, 4) + 28);
+  int x = (LARG - w) / 2;
+  ecra.fillRoundRect(x, 4, w, 32, 12, COR_BALAO);
+  ecra.setTextDatum(MC_DATUM);
+  ecra.setTextColor(TFT_WHITE);
+  ecra.drawString(fala, LARG / 2, 21, 4);
+}
+
+void desenhar(unsigned long agoraMs) {
+  ecra.fillSprite(FUNDO);
+  if (cl.aEmparelhar) {
+    desenharEmparelhar();
+  } else if (temPedido()) {
+    desenharPedido(agoraMs);
+  } else {
+    switch (vista) {
+      case Vista::Cara: desenharCara(agoraMs); break;
+      case Vista::Relogio: desenharRelogio(); break;
+      case Vista::Tempo: desenharTempo(); break;
+      case Vista::Lua: desenharLua(); break;
+      case Vista::Acoes: desenharAcoes(); break;
+      case Vista::GitHub: desenharGitHub(); break;
+      case Vista::Claude: desenharPaginaClaude(); break;
+    }
+    for (auto &c : coracoes) {
+      if (c.vida <= 0) continue;
+      c.y -= c.vy;
+      c.vida--;
+      desenharCoracao(c.x, c.y, 7, COR_CORACAO);
+    }
+    if (vista == Vista::Cara) desenharFala();
+    // pontos no canto: WiFi (verde/vermelho) e Claude (laranja)
+    ecra.fillCircle(LARG - 7, ALT - 7, 3, wifiLigado ? TFT_DARKGREEN : ((agoraMs / 500) % 2 ? TFT_RED : FUNDO));
+    if (clAtivo) ecra.fillCircle(LARG - 17, ALT - 7, 3, COR_LARANJA);
+  }
+  ecra.pushSprite(0, 0);
+}
+
+void animar(float dt) {
+  aproximar(atual.olharX, alvo.olharX, 10, dt);
+  aproximar(atual.olharY, alvo.olharY, 10, dt);
+  aproximar(atual.aberto, alvo.aberto, 4, dt);
+  aproximar(atual.feliz, alvo.feliz, 8, dt);
+  aproximar(atual.sono, alvo.sono, 4, dt);
+  aproximar(atual.espanto, alvo.espanto, 10, dt);
+  aproximar(atual.sorriso, alvo.sorriso, 6, dt);
+  aproximar(atual.boca, alvo.boca, 8, dt);
+  aproximar(atual.corar, alvo.corar, 5, dt);
+}
+
+void copiarDados() {
+  clAtivo = claudeAtivo();
+  Trinco t;
+  tp = tempoAtual;
+  for (int i = 0; i < numAcoes; i++) ac[i] = acoes[i];
+  gh = github;
+  cl = claude;
+}
+
+// ---------- arduino ----------
+
+void setup() {
+  pinMode(PIN_POWER_ON, OUTPUT);
+  digitalWrite(PIN_POWER_ON, HIGH);
+  pinMode(PIN_BUTTON_1, INPUT_PULLUP);
+  pinMode(PIN_BUTTON_2, INPUT_PULLUP);
+  Serial.begin(115200);
+  randomSeed(esp_random());
+  trinco = xSemaphoreCreateMutex();
+
+  tft.init();
+  tft.setRotation(1);  // deitado: 320 x 170
+  tft.fillScreen(TFT_BLACK);
+  pinMode(PIN_LCD_BL, OUTPUT);
+  brilho(BRILHO_DIA);
+
+  FUNDO = TFT_BLACK;
+  COR_OLHOS = tft.color565(90, 230, 255);
+  COR_BOCA = tft.color565(120, 20, 40);
+  COR_ROSA = tft.color565(255, 110, 150);
+  COR_BALAO = tft.color565(40, 44, 60);
+  COR_CINZA = tft.color565(130, 140, 160);
+  COR_AMARELO = tft.color565(255, 210, 40);
+  COR_AZUL = tft.color565(80, 150, 255);
+  COR_CORACAO = tft.color565(255, 70, 110);
+  COR_VERDE = tft.color565(60, 220, 110);
+  COR_VERMELHO = tft.color565(255, 80, 80);
+  COR_LARANJA = tft.color565(230, 130, 80);
+  COR_LUA_ESCURA = tft.color565(35, 38, 50);
+
+  ecra.setColorDepth(16);
+  if (!ecra.createSprite(LARG, ALT)) Serial.println("Sem memoria para o ecra!");
+  Serial.printf("PSRAM: %u bytes, heap livre: %u\n", ESP.getPsramSize(), ESP.getFreeHeap());
+
+  ultimoToque = millis();
+  proximaAtividade = millis() + 12000;
+  ligarWifi();
+  iniciarTarefaRede();
+  iniciarClaude();
+  dizer("Ola! A ligar ao WiFi...", 5000);
+  humor(0.8, 0, 0, 0.8, 0, 0, 3000);
+}
+
+void loop() {
+  static unsigned long ultimo = millis();
+  unsigned long agoraMs = millis();
+  float dt = (agoraMs - ultimo) / 1000.0f;
+  ultimo = agoraMs;
+
+  tratarClaude();
+  copiarDados();
+  tratarBotoes(agoraMs);
+  tratarWifi(agoraMs);
+  tratarEventosClaude(agoraMs);
+  comportamento(agoraMs);
+  animar(dt);
+  desenhar(agoraMs);
+
+  long espera = 33 - (long)(millis() - agoraMs);
+  if (espera > 0) delay(espera);
+}
