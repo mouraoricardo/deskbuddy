@@ -472,7 +472,7 @@ void guardarEstilo() {
 
 void lerEstilo() {
   Preferences p;
-  p.begin("buddy", true);
+  p.begin("buddy", false);
   uint8_t e = p.getUChar("cara", 0);
   p.end();
   estilo = e < (uint8_t)Estilo::Total ? (Estilo)e : Estilo::Classico;
@@ -966,7 +966,10 @@ int partirLinhas(const String &texto, int fonte, int largura, String linhas[], i
       atualL = tentativa;
       continue;
     }
-    if (atualL.isEmpty() || n >= maxLinhas - 1) return maxLinhas + 1;  // nao cabe
+    if (atualL.isEmpty() || n >= maxLinhas - 1) {  // nao cabe: fica o que couber
+      if (atualL.length() && n < maxLinhas) linhas[n++] = atualL;
+      return maxLinhas + 1;
+    }
     linhas[n++] = atualL;
     atualL = palavra;
   }

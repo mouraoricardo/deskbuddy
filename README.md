@@ -3,8 +3,10 @@
 Companheiro de secretaria para a LilyGO T-Display-S3 (ESP32-S3, ecra 170x320).
 
 Liga-se ao WiFi, acerta a hora por NTP e vai fazendo coisas sozinho: pisca os olhos, olha a volta,
-muda de humor, diz frases, dorme a noite e mostra paginas:
+muda de humor, dorme a noite e mostra paginas:
 relogio, tempo (Open-Meteo), fase da lua, acoes (Yahoo Finance), GitHub e Claude.
+Ao longo do dia diz frases inspiradoras em baloes, de acordo com a hora e o dia da semana
+(`src/frases.cpp`). Tem quatro caras: classica, robo, gato e fantasma.
 
 Tambem fala por Bluetooth com a app Claude desktop, com o protocolo do
 [claude-desktop-buddy](https://github.com/anthropics/claude-desktop-buddy/blob/main/REFERENCE.md):

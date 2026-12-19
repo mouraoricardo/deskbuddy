@@ -30,7 +30,7 @@ static unsigned long proximaTentativa = 0;
 
 bool lerDadosWifi(DadosWifi &d) {
   Preferences p;
-  if (p.begin("wifi", true)) {
+  if (p.begin("wifi", false)) {  // false: cria o espaco se nao existir (evita um erro no arranque)
     d.ssid = p.getString("ssid", "");
     d.password = p.getString("pass", "");
     d.eapUtilizador = p.getString("eapu", "");
@@ -219,11 +219,15 @@ void abrirPortal(bool aMao) {
   dns.setErrorReplyCode(DNSReplyCode::NoError);
   dns.start(53, "*", WiFi.softAPIP());
 
-  servidor.on("/", HTTP_GET, paginaInicial);
-  servidor.on("/guardar", HTTP_POST, paginaGuardar);
-  servidor.on("/esquecer", HTTP_POST, paginaEsquecer);
-  servidor.on("/procurar", HTTP_GET, paginaProcurar);
-  servidor.onNotFound(paginaOutra);
+  static bool rotas = false;  // so se registam uma vez, mesmo que o portal abra varias vezes
+  if (!rotas) {
+    rotas = true;
+    servidor.on("/", HTTP_GET, paginaInicial);
+    servidor.on("/guardar", HTTP_POST, paginaGuardar);
+    servidor.on("/esquecer", HTTP_POST, paginaEsquecer);
+    servidor.on("/procurar", HTTP_GET, paginaProcurar);
+    servidor.onNotFound(paginaOutra);
+  }
   servidor.begin();
   WiFi.scanNetworks(true);
 
