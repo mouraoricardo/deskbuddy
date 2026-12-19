@@ -18,6 +18,10 @@ constexpr unsigned long NOVA_TENTATIVA_MS = 60000;
 static WebServer servidor(80);
 static DNSServer dns;
 static bool ativo = false;
+static bool manual = false;      // aberto com os botoes: fica aberto mesmo com o WiFi a funcionar
+static bool teveCliente = false;
+static unsigned long abertoEm = 0;
+constexpr unsigned long MANUAL_MAX_MS = 300000;  // aberto a mao e ninguem apareceu: fecha ao fim de 5 min
 static String nomeRede, senhaRede;
 static unsigned long reiniciarEm = 0;
 static unsigned long proximaTentativa = 0;
@@ -197,7 +201,7 @@ static void paginaOutra() {
 
 // ---------- portal ----------
 
-void abrirPortal() {
+void abrirPortal(bool aMao) {
   if (ativo) return;
   uint8_t mac[6];
   WiFi.macAddress(mac);
@@ -224,19 +228,22 @@ void abrirPortal() {
   WiFi.scanNetworks(true);
 
   ativo = true;
+  manual = aMao;
+  teveCliente = false;
+  abertoEm = millis();
   proximaTentativa = millis() + NOVA_TENTATIVA_MS;
   Serial.printf("Portal: rede \"%s\", palavra-passe \"%s\", pagina http://%s/\n", nomeRede.c_str(), senhaRede.c_str(),
                 WiFi.softAPIP().toString().c_str());
 }
 
-static void fecharPortal() {
+void fecharPortal() {
   servidor.stop();
   dns.stop();
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   ativo = false;
-  Serial.println("Portal: fechado, o WiFi voltou");
+  Serial.println("Portal: fechado");
 }
 
 void tratarPortal(unsigned long agoraMs, bool wifiLigado) {
@@ -261,7 +268,7 @@ void tratarPortal(unsigned long agoraMs, bool wifiLigado) {
       temDados = lerDadosWifi(d);
     }
     unsigned long espera = jaLigou ? ESPERA_PERDA_MS : ESPERA_ARRANQUE_MS;
-    if (!temDados || agoraMs - semWifiDesde > espera) abrirPortal();
+    if (!temDados || agoraMs - semWifiDesde > espera) abrirPortal(false);
     return;
   }
 
@@ -270,7 +277,9 @@ void tratarPortal(unsigned long agoraMs, bool wifiLigado) {
   if (reiniciarEm) return;
 
   bool cliente = WiFi.softAPgetStationNum() > 0;
-  if (wifiLigado && !cliente) {
+  if (cliente) teveCliente = true;
+  bool podeFechar = !manual || teveCliente || agoraMs - abertoEm > MANUAL_MAX_MS;
+  if (wifiLigado && !cliente && podeFechar) {
     fecharPortal();
     jaLigou = true;
     semWifiDesde = agoraMs;
@@ -292,3 +301,4 @@ String portalTextoQR() {
   if (portalTemCliente()) return "http://" + WiFi.softAPIP().toString() + "/";
   return "WIFI:T:WPA;S:" + nomeRede + ";P:" + senhaRede + ";;";
 }
+bool portalManual() { return ativo && manual; }

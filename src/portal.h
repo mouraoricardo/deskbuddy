@@ -15,7 +15,9 @@ bool lerDadosWifi(DadosWifi &d);
 // Chamar no loop: abre o portal quando o WiFi falha e trata dos pedidos da pagina.
 void tratarPortal(unsigned long agoraMs, bool wifiLigado);
 // Abre o portal ja (por exemplo, ao carregar nos dois botoes).
-void abrirPortal();
+void abrirPortal(bool aMao = true);
+void fecharPortal();
+bool portalManual();  // aberto com os botoes (o WiFi pode estar a funcionar)
 bool portalAtivo();
 
 // Para o ecra.

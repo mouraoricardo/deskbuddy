@@ -354,12 +354,12 @@ void comportamento(unsigned long agoraMs) {
     humorBase();
   }
   // frase inspiradora de vez em quando (a primeira uns minutos depois de ligar)
-  if (!proximaInspiracao) proximaInspiracao = agoraMs + random(120000, 240000);
+  if (!proximaInspiracao) proximaInspiracao = agoraMs + random(60000, 120000);
   tm th;
   if ((long)(agoraMs - proximaInspiracao) >= 0 && vista == Vista::Cara && !falaVisivel() && !temPedido() &&
       agora(th)) {
     String f = fraseInspiradora(th);
-    unsigned long dur = min(12000UL, 4000UL + f.length() * 80UL);
+    unsigned long dur = min(15000UL, 6000UL + f.length() * 100UL);
     humor(0.5, 0, 0, 0.8, 0, 0.3, dur);
     dizer(f, dur);
     proximaInspiracao = agoraMs + random(INSPIRACAO_MIN_MS, INSPIRACAO_MAX_MS);
@@ -395,6 +395,13 @@ void tratarBotoes(unsigned long agoraMs) {
   bool baixo = carregado(PIN_BUTTON_1, b1, t1);
   bool cima = carregado(PIN_BUTTON_2, b2, t2);
   if (!baixo && !cima) return;
+  // configuracao aberta com os botoes: outro toque fecha-a
+  if (portalManual() && ambosDesde == 0 && !temPedido()) {
+    fecharPortal();
+    ultimoToque = agoraMs;
+    dizer("Pronto, WiFi como estava.", 3000);
+    return;
+  }
 
   ultimoToque = agoraMs;
   if (aDormir) acordadoAte = agoraMs + 30000;
@@ -770,7 +777,7 @@ void desenharPortal(unsigned long agoraMs) {
     ecra.drawString("192.168.4.1", x, 104, 4);
   } else {
     ecra.setTextColor((agoraMs / 600) % 2 ? COR_LARANJA : COR_AMARELO);
-    ecra.drawString("Sem WiFi", x, 6, 4);
+    ecra.drawString(portalManual() ? "Nova rede" : "Sem WiFi", x, 6, 4);
     ecra.setTextColor(TFT_WHITE);
     ecra.drawString("Le o QR com o", x, 38, 2);
     ecra.drawString("telemovel", x, 56, 2);
