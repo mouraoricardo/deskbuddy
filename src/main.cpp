@@ -6,6 +6,8 @@
 //
 // Botao de baixo (BOOT): proxima pagina.   Num pedido do Claude: NAO.
 // Botao de cima:          festas.            Num pedido do Claude: SIM.
+// Botao de cima 1,5 s:    muda de cara (classica, robo, gato, fantasma).
+// Os dois botoes 3 s:     configurar o WiFi.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -19,6 +21,7 @@
 #include "portal.h"
 #include "frases.h"
 #include <qrcode.h>
+#include <Preferences.h>
 
 // ---------- dados partilhados (declarados em estado.h) ----------
 SemaphoreHandle_t trinco;
@@ -381,6 +384,8 @@ bool carregado(int pino, bool &anterior, unsigned long &quando) {
   return novo;
 }
 
+void trocarEstilo();
+
 void tratarBotoes(unsigned long agoraMs) {
   static bool b1 = false, b2 = false;
   static unsigned long t1 = 0, t2 = 0;
@@ -391,6 +396,21 @@ void tratarBotoes(unsigned long agoraMs) {
     else if (agoraMs - ambosDesde > 3000 && !portalAtivo()) abrirPortal();
   } else {
     ambosDesde = 0;
+  }
+  // botao de cima 1,5 s: muda de cara
+  static unsigned long cimaDesde = 0;
+  static bool trocou = false;
+  if (digitalRead(PIN_BUTTON_2) == LOW && digitalRead(PIN_BUTTON_1) == HIGH) {
+    if (!cimaDesde) cimaDesde = agoraMs;
+    else if (!trocou && agoraMs - cimaDesde > 1500 && !temPedido() && !portalAtivo()) {
+      trocou = true;
+      vista = Vista::Cara;
+      ultimoToque = agoraMs;
+      trocarEstilo();
+    }
+  } else {
+    cimaDesde = 0;
+    trocou = false;
   }
   bool baixo = carregado(PIN_BUTTON_1, b1, t1);
   bool cima = carregado(PIN_BUTTON_2, b2, t2);
@@ -435,24 +455,70 @@ void tratarBotoes(unsigned long agoraMs) {
 
 // ---------- desenho: cara ----------
 
-void desenharOlho(int cx, int cy, float piscar) {
+// Caras do DeskBuddy. Todas usam o mesmo estado (olhar, piscar, humor, boca, corar),
+// so muda o desenho. Muda-se com o botao de cima carregado 1,5 s; a escolha fica guardada.
+enum class Estilo { Classico, Robo, Gato, Fantasma, Total };
+Estilo estilo = Estilo::Classico;
+const char *NOMES_ESTILO[] = {"Sou eu outra vez!", "Agora sou um robo!", "Miau! Sou um gato!", "Buuu! Sou um fantasma!"};
+
+uint16_t COR_ROBO, COR_GATO, COR_FANTASMA, COR_FANTASMA_OLHOS;
+
+void guardarEstilo() {
+  Preferences p;
+  p.begin("buddy", false);
+  p.putUChar("cara", (uint8_t)estilo);
+  p.end();
+}
+
+void lerEstilo() {
+  Preferences p;
+  p.begin("buddy", true);
+  uint8_t e = p.getUChar("cara", 0);
+  p.end();
+  estilo = e < (uint8_t)Estilo::Total ? (Estilo)e : Estilo::Classico;
+}
+
+void trocarEstilo() {
+  estilo = (Estilo)(((int)estilo + 1) % (int)Estilo::Total);
+  guardarEstilo();
+  humor(1, 0, 0.6, 1, 0, 0.4, 3000);
+  dizer(NOMES_ESTILO[(int)estilo], 3000);
+}
+
+// Olho generico: retangulo arredondado que pisca, se espanta, fica feliz (^) ou com sono.
+// "fundo" e a cor por tras do olho (para os recortes); "pupila" desenha a pupila de gato.
+void desenharOlho(int cx, int cy, float piscar, int w0, int h0, int raio, uint16_t cor, uint16_t fundo, bool brilho,
+                  bool pupila = false) {
   float s = 1 + 0.18f * atual.espanto;
-  int w = 52 * s;
-  int h = max(6, (int)(70 * s * atual.aberto * piscar));
+  int w = w0 * s;
+  int h = max(6, (int)(h0 * s * atual.aberto * piscar));
   int x = cx - w / 2, y = cy - h / 2;
-  ecra.fillRoundRect(x, y, w, h, min(16, h / 2), COR_OLHOS);
-  if (h > 24) ecra.fillCircle(x + w * 0.7f, y + h * 0.28f, 5, TFT_WHITE);
+  ecra.fillRoundRect(x, y, w, h, min(raio, h / 2), cor);
+  if (pupila && h > 20) {
+    int pw = 4 + (int)(atual.espanto * 8);  // espantado: pupila redonda
+    ecra.fillEllipse(cx + (int)(atual.olharX * 6), cy, pw, max(3, h / 2 - 5), FUNDO);
+  }
+  if (brilho && h > 24) ecra.fillCircle(x + w * 0.7f, y + h * 0.28f, max(3, w / 10), TFT_WHITE);
   if (atual.feliz > 0.02f) {
     int r = w * 0.8f;
-    ecra.fillCircle(cx, y + h + r - (int)(atual.feliz * h * 0.6f), r, FUNDO);
+    ecra.fillCircle(cx, y + h + r - (int)(atual.feliz * h * 0.6f), r, fundo);
   }
-  if (atual.sono > 0.02f) ecra.fillRect(x - 2, y - 2, w + 4, (int)(atual.sono * h * 0.6f) + 2, FUNDO);
+  if (atual.sono > 0.02f) ecra.fillRect(x - 2, y - 2, w + 4, (int)(atual.sono * h * 0.6f) + 2, fundo);
 }
 
 void desenharCoracao(int x, int y, int s, uint16_t c) {
   ecra.fillCircle(x - s / 2, y, s / 2 + 1, c);
   ecra.fillCircle(x + s / 2, y, s / 2 + 1, c);
   ecra.fillTriangle(x - s - 1, y + 1, x + s + 1, y + 1, x, y + s + s / 2, c);
+}
+
+// sorriso em arco (sorriso -1 triste .. 1 contente), feito de pontos de raio r
+void desenharSorriso(int mx, int my, int meia, int r, uint16_t cor) {
+  for (int i = -meia; i <= meia; i++) {
+    float t = i / (float)meia;
+    int y = my + atual.sorriso * 8 * (1 - t * t) - atual.sorriso * 4;
+    ecra.fillCircle(mx + i, y, r, cor);
+  }
 }
 
 void desenharCara(unsigned long agoraMs) {
@@ -462,29 +528,124 @@ void desenharCara(unsigned long agoraMs) {
 
   int dx = atual.olharX * 16, dy = atual.olharY * 12;
   if (baixar > 1) dy = max(dy, 0) + (int)baixar;  // balao grande: a cara desce e nao olha para cima
-  desenharOlho(112 + dx, 82 + dy, piscar);
-  desenharOlho(208 + dx, 82 + dy, piscar);
-
-  if (atual.corar > 0.05f) {
-    ecra.fillEllipse(84 + dx, 128 + dy, 14 * atual.corar, 6 * atual.corar, COR_ROSA);
-    ecra.fillEllipse(236 + dx, 128 + dy, 14 * atual.corar, 6 * atual.corar, COR_ROSA);
-  }
-
   int mx = 160 + dx / 2, my = 140 + dy / 3 + (int)(baixar * 0.4f);
+
   // a falar: a boca mexe-se enquanto o balao aparece
   float boca = atual.boca;
   unsigned long aFalar = agoraMs - falaDesde;
   if (falaVisivel() && aFalar < min(4000UL, 400UL + fala.length() * 55UL))
     boca = max(boca, 0.12f + 0.22f * fabsf(sinf(aFalar / 85.0f)));
-  if (boca > 0.08f) {
-    ecra.fillEllipse(mx, my, 8 + 5 * boca, 3 + 10 * boca, COR_BOCA);
-    ecra.drawEllipse(mx, my, 8 + 5 * boca, 3 + 10 * boca, COR_OLHOS);
-  } else {
-    for (int i = -20; i <= 20; i++) {
-      float t = i / 20.0f;
-      int y = my + atual.sorriso * 8 * (1 - t * t) - atual.sorriso * 4;
-      ecra.fillCircle(mx + i, y, 2, COR_OLHOS);
+
+  switch (estilo) {
+    case Estilo::Classico: {
+      desenharOlho(112 + dx, 82 + dy, piscar, 52, 70, 16, COR_OLHOS, FUNDO, true);
+      desenharOlho(208 + dx, 82 + dy, piscar, 52, 70, 16, COR_OLHOS, FUNDO, true);
+      if (atual.corar > 0.05f) {
+        ecra.fillEllipse(84 + dx, 128 + dy, 14 * atual.corar, 6 * atual.corar, COR_ROSA);
+        ecra.fillEllipse(236 + dx, 128 + dy, 14 * atual.corar, 6 * atual.corar, COR_ROSA);
+      }
+      if (boca > 0.08f) {
+        ecra.fillEllipse(mx, my, 8 + 5 * boca, 3 + 10 * boca, COR_BOCA);
+        ecra.drawEllipse(mx, my, 8 + 5 * boca, 3 + 10 * boca, COR_OLHOS);
+      } else {
+        desenharSorriso(mx, my, 20, 2, COR_OLHOS);
+      }
+      break;
     }
+
+    case Estilo::Robo: {
+      // antena com luz a piscar e parafusos de lado
+      int ax = 160 + dx / 2, topo = 82 + dy - 52;
+      ecra.drawWideLine(ax, topo, ax, topo - 18, 3, COR_CINZA, FUNDO);
+      bool luz = (agoraMs / 700) % 2 || (clAtivo && cl.aCorrer > 0 && (agoraMs / 150) % 2);
+      ecra.fillCircle(ax, topo - 22, 6, luz ? COR_VERMELHO : COR_BALAO);
+      ecra.drawRoundRect(52 + dx / 2, topo, 216, 140, 18, COR_CINZA);
+      for (int lado = 0; lado < 2; lado++) {
+        int bx = lado ? 268 + dx / 2 : 52 + dx / 2;
+        ecra.fillRect(lado ? bx : bx - 10, 82 + dy - 10, 10, 20, COR_CINZA);
+      }
+      desenharOlho(118 + dx, 80 + dy, piscar, 50, 56, 4, COR_ROBO, FUNDO, false);
+      desenharOlho(202 + dx, 80 + dy, piscar, 50, 56, 4, COR_ROBO, FUNDO, false);
+      if (atual.corar > 0.05f) {  // bochechas em "LED"
+        for (int i = 0; i < 3; i++) {
+          ecra.fillRect(80 + dx + i * 7, 122 + dy, 4, 4, COR_ROSA);
+          ecra.fillRect(226 + dx + i * 7, 122 + dy, 4, 4, COR_ROSA);
+        }
+      }
+      // boca de LEDs: quadradinhos em arco, ou um retangulo aberto
+      if (boca > 0.08f) {
+        int bw = 26 + 12 * boca, bh = 6 + 20 * boca;
+        ecra.fillRect(mx - bw / 2, my - bh / 2, bw, bh, COR_BOCA);
+        ecra.drawRect(mx - bw / 2, my - bh / 2, bw, bh, COR_ROBO);
+      } else {
+        for (int i = -24; i <= 24; i += 8) {
+          float t = i / 24.0f;
+          int y = my + atual.sorriso * 8 * (1 - t * t) - atual.sorriso * 4;
+          ecra.fillRect(mx + i - 3, y - 3, 6, 6, COR_ROBO);
+        }
+      }
+      break;
+    }
+
+    case Estilo::Gato: {
+      // orelhas
+      for (int lado = -1; lado <= 1; lado += 2) {
+        int ox = 160 + lado * 72 + dx / 2, oy = 40 + dy / 2;
+        ecra.fillTriangle(ox - 28, oy + 8, ox + 28, oy + 8, ox + lado * 14, oy - 32, COR_GATO);
+        ecra.fillTriangle(ox - 15, oy + 6, ox + 15, oy + 6, ox + lado * 10, oy - 18, COR_ROSA);
+      }
+      desenharOlho(116 + dx, 84 + dy, piscar, 46, 54, 23, COR_GATO, FUNDO, true, true);
+      desenharOlho(204 + dx, 84 + dy, piscar, 46, 54, 23, COR_GATO, FUNDO, true, true);
+      if (atual.corar > 0.05f) {
+        ecra.fillEllipse(86 + dx, 122 + dy, 12 * atual.corar, 5 * atual.corar, COR_ROSA);
+        ecra.fillEllipse(234 + dx, 122 + dy, 12 * atual.corar, 5 * atual.corar, COR_ROSA);
+      }
+      // bigodes
+      for (int lado = -1; lado <= 1; lado += 2) {
+        for (int k = -1; k <= 1; k++) {
+          ecra.drawLine(mx + lado * 30, my - 6 + k * 5, mx + lado * 72, my - 10 + k * 11, COR_CINZA);
+        }
+      }
+      // nariz
+      ecra.fillTriangle(mx - 6, my - 12, mx + 6, my - 12, mx, my - 6, COR_ROSA);
+      if (boca > 0.08f) {
+        ecra.fillEllipse(mx, my + 2, 6 + 5 * boca, 2 + 9 * boca, COR_BOCA);
+        ecra.drawEllipse(mx, my + 2, 6 + 5 * boca, 2 + 9 * boca, COR_GATO);
+      } else {
+        // boca em "w"
+        float curva = 2 + max(0.0f, atual.sorriso) * 4;
+        for (int i = -14; i <= 14; i++) {
+          float t = (abs(i) - 7) / 7.0f;
+          int y = my - 4 + curva * (1 - t * t) - (atual.sorriso < 0 ? atual.sorriso * 6 : 0);
+          ecra.fillCircle(mx + i, y, 1, COR_GATO);
+        }
+      }
+      break;
+    }
+
+    case Estilo::Fantasma: {
+      // corpo a flutuar, com a bainha ondulada
+      int fy = (int)(sinf(agoraMs / 600.0f) * 4) + dy / 2;
+      int cx = 160 + dx / 2, topo = 14 + fy;
+      ecra.fillRoundRect(cx - 92, topo, 184, 170, 80, COR_FANTASMA);
+      int onda = (agoraMs / 60) % 36;
+      for (int k = -1; k < 7; k++) ecra.fillCircle(cx - 92 + k * 36 + onda, 172, 15, FUNDO);
+      desenharOlho(124 + dx, 78 + dy + fy / 2, piscar, 36, 50, 18, COR_FANTASMA_OLHOS, COR_FANTASMA, true);
+      desenharOlho(196 + dx, 78 + dy + fy / 2, piscar, 36, 50, 18, COR_FANTASMA_OLHOS, COR_FANTASMA, true);
+      if (atual.corar > 0.05f) {
+        ecra.fillEllipse(98 + dx, 116 + dy, 12 * atual.corar, 5 * atual.corar, COR_ROSA);
+        ecra.fillEllipse(222 + dx, 116 + dy, 12 * atual.corar, 5 * atual.corar, COR_ROSA);
+      }
+      int by = my - 8 + fy / 2;
+      if (boca > 0.08f) {
+        ecra.fillEllipse(mx, by, 7 + 5 * boca, 4 + 10 * boca, COR_FANTASMA_OLHOS);
+      } else {
+        desenharSorriso(mx, by, 14, 2, COR_FANTASMA_OLHOS);
+      }
+      break;
+    }
+
+    default: break;
   }
 
   if (aDormir) {
@@ -492,14 +653,14 @@ void desenharCara(unsigned long agoraMs) {
     ecra.setTextColor(COR_CINZA);
     for (int i = 0; i < 3; i++) {
       float f = ((agoraMs / 30 + i * 33) % 100) / 100.0f;
-      ecra.drawString("z", 250 + i * 14 + f * 10, 70 - f * 60, 2 + (i > 0 ? 2 : 0));
+      ecra.drawString("z", 270 + i * 14 + f * 10, 70 - f * 60, 2 + (i > 0 ? 2 : 0));
     }
   }
 
   // o Claude esta a trabalhar: tres pontinhos a andar por baixo da boca
   if (clAtivo && cl.aCorrer > 0 && !aDormir) {
     int passo = (agoraMs / 250) % 4;
-    for (int i = 0; i < 3; i++) ecra.fillCircle(150 + i * 10, 162, 2, i < passo ? COR_LARANJA : COR_BALAO);
+    for (int i = 0; i < 3; i++) ecra.fillCircle(150 + i * 10, 164, 2, i < passo ? COR_LARANJA : COR_BALAO);
   }
 }
 
@@ -932,6 +1093,11 @@ void setup() {
   COR_VERMELHO = tft.color565(255, 80, 80);
   COR_LARANJA = tft.color565(230, 130, 80);
   COR_LUA_ESCURA = tft.color565(35, 38, 50);
+  COR_ROBO = tft.color565(90, 255, 150);
+  COR_GATO = tft.color565(255, 190, 70);
+  COR_FANTASMA = tft.color565(225, 230, 250);
+  COR_FANTASMA_OLHOS = tft.color565(40, 36, 70);
+  lerEstilo();
 
   ecra.setColorDepth(16);
   if (!ecra.createSprite(LARG, ALT)) Serial.println("Sem memoria para o ecra!");

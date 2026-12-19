@@ -14,6 +14,8 @@ acorda quando o Claude trabalha e deixa aprovar ou negar pedidos de autorizacao 
 
 - Baixo (BOOT): proxima pagina. Num pedido do Claude: NAO.
 - Cima: festas. Num pedido do Claude: SIM.
+- Cima durante 1,5 s: muda de cara (classica, robo, gato, fantasma). A escolha fica guardada.
+- Os dois durante 3 s: abre a configuracao do WiFi (outro toque fecha-a).
 
 ## Configurar
 
